@@ -59,7 +59,7 @@ def place(x, y, w, h, flat=False):
 def shape(height):
     global run_id
     run_id += 1
-    core.ui.evaluate_js("document.getElementById('fx')?.remove()")
+    clip()
     x, y, w, h, up = layout(height)
     core.ui.evaluate_js(f"document.body.classList.toggle('up',{json.dumps(up)})")
     place(x, y, w, h)
@@ -76,32 +76,65 @@ def backdrop():
     return snapshot(*layout(core.OPEN)[:4])
 
 
-# The window holds still while CSS animates a pill over a snapshot of the screen (smooth, no resizing).
-DURATION = {"bounce": 0.42, "expand": 0.6, "slide": 0.3, "none": 0}
-FX = r"""(a => {
-  document.getElementById('fx')?.remove();
-  const f = document.createElement('div'); f.id = 'fx'; f.style.backgroundImage = `url(${a.sharp})`;
-  f.innerHTML = '<div id="pill"><svg width="20" height="20" fill="none" stroke="#c9ccd6" stroke-width="2"><circle cx="8.5" cy="8.5" r="6.5"/><path d="M13.5 13.5 18 18"/></svg><span>Search Fisch wiki...</span></div>';
-  f.firstChild.style.backgroundImage = `linear-gradient(rgba(36,40,52,${a.dark}),rgba(20,23,32,${a.dark})),url(${a.blur})`;
-  f.style.setProperty('--d', a.up ? '30px' : '-30px');
-  document.body.append(f);
-})"""
+gdi32 = ctypes.windll.gdi32
+gdi32.CreateRoundRectRgn.restype = wintypes.HRGN
+gdi32.CreateRoundRectRgn.argtypes = [ctypes.c_int] * 6
+user32.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN, wintypes.BOOL]
 
 
-def prepare(look):
-    """Call while the bar is hidden. Returns the padded window rectangle."""
+def clip(rect=None, d=0):
+    """Show only this rounded part of the bar window. None shows all of it."""
+    hwnd = user32.FindWindowW(None, core.TITLE)
+    rgn = None
+    if rect:
+        l, t, r, b = (int(v) for v in rect)
+        rgn = gdi32.CreateRoundRectRgn(l, t, r, b, int(d), int(d))
+    user32.SetWindowRgn(hwnd, rgn, True)
+
+
+def animate(kind, me, look):
     x, y, w, h, up = layout(core.BAR, look)
-    m = int(M * user32.GetDpiForSystem() / 96)
-    big = (x - m, y - m, w + 2 * m, h + 2 * m)
-    args = dict(sharp=snapshot(*big, blur=0), blur=snapshot(x, y, w, h), dark=cfg["opacity"], up=up)
-    core.ui.evaluate_js(f"{FX}({json.dumps(args)})")
-    place(*big, flat=True)
-    return big
+    k = user32.GetDpiForSystem() / 96
+    length = {"bounce": 0.42, "expand": 0.55, "slide": 0.3}.get(kind, 0)
+    back = lambda t: 1 + 2.7 * (t - 1) ** 3 + 1.7 * (t - 1) ** 2  # overshoots, then settles
+    soft = lambda t: 1 - (1 - t) ** 3
+    way = 1 if up else -1
+    start, intro = time.time(), kind == "expand"
+    while length and me == run_id:
+        t = min(1, (time.time() - start) / length)
+        cw, ch, d, dy = w, h, 16 * k, 0
+        if kind == "bounce":
+            grow = min(1, 0.4 + 0.6 * soft(min(1, t * 1.8)))
+            cw, ch, d = w * grow, h * grow, 16 * k + (1 - grow) * h
+            dy = way * (1 - back(t)) * 28 * k
+        elif kind == "slide":
+            ch, dy = h * soft(min(1, t * 1.6)), way * (1 - back(t)) * 36 * k
+        elif t < 0.4:  # a round search icon pops in
+            size = h * max(0.05, min(1, back(t / 0.4)))
+            cw, ch, d, dy = size, size, size, way * (1 - back(t / 0.4)) * 18 * k
+        else:          # then stretches both ways
+            if intro:
+                core.ui.evaluate_js("document.body.classList.remove('intro')")
+                intro = False
+            p = soft((t - 0.4) / 0.6)
+            cw, d = h + (w - h) * p, h + (16 * k - h) * p
+        clip(((w - cw) / 2, (h - ch) / 2, (w + cw) / 2 + 1, (h + ch) / 2 + 1), d)
+        place(x, y + int(dy), w, h)
+        if t >= 1:
+            break
+        time.sleep(0.008)
+    if intro:
+        core.ui.evaluate_js("document.body.classList.remove('intro')")
+    if me == run_id:
+        clip()
+        place(x, y, w, h)
 
 
-def play(kind):
-    core.ui.evaluate_js("{const p=document.getElementById('pill'); if(p){p.className=''; void p.offsetWidth; "
-                        f"p.className='{kind}';}}}}")
+def hidden_start(kind):
+    """Before an animation: nothing visible, and the icon centred for the expand style."""
+    if kind != "none":
+        clip((0, 0, 1, 1))
+        core.ui.evaluate_js(f"document.body.classList.toggle('intro', {json.dumps(kind == 'expand')})")
 
 
 def stop_preview():
@@ -110,6 +143,8 @@ def stop_preview():
     if previewing:
         previewing = False
         core.ui.hide()
+        clip()
+        core.ui.evaluate_js("document.body.classList.remove('intro')")
 
 
 def preview(look):
@@ -123,13 +158,21 @@ def preview(look):
         if me != run_id:
             return
         theme()
-        big = prepare(look)
+        x, y, w, h, up = layout(core.BAR, look)
+        core.ui.evaluate_js(f"document.body.classList.toggle('up',{json.dumps(up)}); q.value=''; reset(); "
+                            f"document.getElementById('bg').src='{snapshot(*layout(core.OPEN, look)[:4])}'")
+        place(x, y, w, h)
+        hidden_start(look["anim"])
         core.ui.show()
-        place(*big, flat=True)
+        place(x, y, w, h)
         user32.SetForegroundWindow(user32.FindWindowW(None, "Fisch It Settings"))
+        time.sleep(0.1)
         while me == run_id:
-            play(look["anim"])
-            time.sleep(1.8)
+            animate(look["anim"], me, look)
+            time.sleep(1.5)
+            if me == run_id:
+                hidden_start(look["anim"])
+                time.sleep(0.15)
 
     threading.Thread(target=loop, daemon=True).start()
 
@@ -139,19 +182,8 @@ def theme():
            f"#bg{{left:50%;transform:translateX(-50%);width:{core.WIDTH}px;height:{core.OPEN}px}}"
            "body.up{display:flex;flex-direction:column-reverse} body.up input{flex:none}"
            "body.up #bg{top:auto;bottom:0}"
-           "#fx{position:fixed;inset:0;z-index:20;background-size:100% 100%}"
-           "#pill{position:absolute;top:40px;bottom:40px;left:40px;right:40px;border-radius:8px;overflow:hidden;background-size:cover;display:flex;align-items:center;gap:12px;padding-left:18px;white-space:nowrap;box-shadow:inset 0 0 0 1px #ffffff30,inset 0 1px 1px #ffffff70;opacity:0}"
-           "#pill svg{flex:none} #pill span{font-size:19px;color:#ffffff80}"
-           "#pill.none{opacity:1}"
-           "#pill.bounce{animation:pop .42s cubic-bezier(.25,.9,.35,1) both}"
-           "#pill.slide{animation:slide .3s cubic-bezier(.2,.9,.3,1.25) both}"
-           "#pill.expand{animation:grow .6s cubic-bezier(.3,.8,.3,1) both} #pill.expand span{animation:late .6s both}"
-           "@keyframes pop{0%{opacity:0;transform:scale(.55)}45%{opacity:1;transform:scale(1.07)}72%{transform:scale(.98)}100%{opacity:1;transform:none}}"
-           "@keyframes slide{from{opacity:0;transform:translateY(var(--d))}to{opacity:1;transform:none}}"
-           "@keyframes grow{0%{opacity:0;left:calc(50% - 28px);right:calc(50% - 28px);border-radius:28px;transform:scale(.2)}"
-           "22%{opacity:1;transform:scale(1.18)}36%{left:calc(50% - 28px);right:calc(50% - 28px);border-radius:28px;transform:scale(1)}"
-           "80%{left:32px;right:32px;border-radius:22px}100%{opacity:1;left:40px;right:40px;border-radius:8px}}"
-           "@keyframes late{0%,55%{opacity:0}100%{opacity:1}}")
+           "input{transition:background-position .25s ease-out} input::placeholder{transition:color .2s}"
+           "body.intro input{background-position:center;caret-color:transparent} body.intro input::placeholder{color:transparent}")
     core.ui.evaluate_js("(document.getElementById('theme')||document.head.appendChild(Object.assign("
                         f"document.createElement('style'),{{id:'theme'}}))).textContent={json.dumps(css)}")
 
@@ -174,24 +206,19 @@ def toggle():
     core.ui.evaluate_js(f"document.getElementById('bg').src='{backdrop()}'; q.value=''; hist=[]; reset()")
     shape(core.BAR)
     kind = cfg["anim"]
-    if kind != "none":
-        big = prepare(cfg)
     me = run_id
+    x, y, w, h, _ = layout(core.BAR)
+    hidden_start(kind)
     core.ui.show()
     core.visible = True
-    if kind != "none":
-        place(*big, flat=True)
+    place(x, y, w, h)
     user32.keybd_event(0x12, 0, 0, 0)
     user32.SetForegroundWindow(user32.FindWindowW(None, core.TITLE))
     user32.keybd_event(0x12, 0, 2, 0)
     core.ui.evaluate_js("q.focus()")
-    if kind == "none":
-        return shape(core.BAR)
-    time.sleep(0.03)
-    play(kind)
-    time.sleep(DURATION.get(kind, 0.5) + 0.03)
-    if me == run_id and core.visible:  # not typing results or closed meanwhile
-        shape(core.BAR)
+    if kind != "none":
+        time.sleep(0.07)  # let the page paint while still invisible (no black flash)
+        animate(kind, me, cfg)
 
 
 def apply():
@@ -370,6 +397,7 @@ def started():
 
 def run(module):
     global core, panel
+    ctypes.windll.winmm.timeBeginPeriod(1)  # smooth 8 ms animation frames
     core = module
     # first launch of a downloaded exe: install to a stable folder
     if getattr(sys, "frozen", False) and Path(sys.executable).resolve() != EXE.resolve():
