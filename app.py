@@ -10,7 +10,7 @@ from version import VERSION, REPO
 HOME = Path(os.environ["LOCALAPPDATA"]) / "FischIt"
 CONFIG, EXE = HOME / "settings.json", HOME / "FischIt.exe"
 cfg = {"hotkey": "shift+f", "x": 0.5, "y": 0.03, "opacity": 0.68, "anim": "bounce", "autostart": False, "roblox_only": True,
-       "updates": True, "setup_done": False, "schema": 2}
+       "updates": True, "setup_done": False, "schema": 3}
 M, run_id, previewing = 40, 0, False
 user32 = ctypes.windll.user32
 user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND] + [ctypes.c_int] * 4 + [wintypes.UINT]
@@ -247,6 +247,7 @@ class Settings:
         preview(cfg_now)
 
     def save(self, new):
+        new["hotkey"] = new.get("hotkey") or "shift+f"
         cfg.update(new, setup_done=True)
         apply()
         stop_preview()
@@ -285,12 +286,12 @@ input[type=checkbox]:checked{background:#30d158} input[type=checkbox]:checked::a
 .g{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin:6px 0} .g button.on{background:#0a84ff}</style>
 <div class="pywebview-drag-region"><h2 id="t">Settings</h2><button id="x" onclick="pywebview.api.close()">✕</button></div><p id="v"></p>Position<div class="g" id="pos"></div>
 <label><span>Move anywhere (click to drop)</span><button id="drag">Place it</button></label>
-<label>Keybind<input id="hotkey" readonly></label>
+<label>Keybind<input id="hotkey" value="shift+f" readonly></label>
 <label>Animation<select id="anim"><option value="bounce">Elastic bounce</option><option value="expand">Icon expand</option><option value="slide">Slide in</option><option value="none">None</option></select></label>
 <label>Glass darkness<input type="range" id="opacity" min="0.4" max="0.95" step="0.01"></label>
 <label>Start when PC boots<input type="checkbox" id="autostart"></label>
-<label>Only open while Roblox is running<input type="checkbox" id="roblox_only"></label>
-<label>Update automatically<input type="checkbox" id="updates"></label>
+<label>Only open while Roblox is running<input type="checkbox" id="roblox_only" checked></label>
+<label>Update automatically<input type="checkbox" id="updates" checked></label>
 <button id="save">Save</button><script>
 const $ = id => document.getElementById(id), keys = ['hotkey','anim','opacity'], checks = ['autostart','roblox_only','updates'];
 let x, y;
@@ -308,21 +309,25 @@ $('anim').onchange = send; $('opacity').onchange = send;
 </script>"""
 
 
-def update():
-    """Swap in the newest GitHub release, then restart."""
-    if not (cfg["updates"] and REPO and getattr(sys, "frozen", False)):
+def update(manual=False):
+    """Swap in the newest GitHub release, then restart. manual: asked for from the tray."""
+    say = lambda text: tray.notify(text, "Fisch It") if manual else None
+    if not (REPO and getattr(sys, "frozen", False)):
+        return say("Updates only work in the released exe.")
+    if not (manual or cfg["updates"]):
         return
     try:
         with urllib.request.urlopen(f"https://api.github.com/repos/{REPO}/releases/latest", timeout=10) as r:
             rel = json.load(r)
         ver = lambda s: tuple(int(n) for n in s.lstrip("v").split("."))
         if ver(rel["tag_name"]) <= ver(VERSION):
-            return
+            return say(f"You're up to date (version {VERSION}).")
         asset = next(a for a in rel["assets"] if a["name"] == "FischIt.exe")
         new = HOME / "update.exe"
         urllib.request.urlretrieve(asset["browser_download_url"], new)
         if new.stat().st_size != asset["size"]:
-            return
+            return say("The download was incomplete. Please try again.")
+        say(f"Installing {rel['tag_name']}, restarting...")
         bat = HOME / "update.bat"
         bat.write_text(f'@echo off\n:retry\ntimeout /t 2 >nul\nmove /y "{new}" "{sys.executable}" >nul || goto retry\n'
                        f'start "" "{sys.executable}"\n')
@@ -330,7 +335,7 @@ def update():
                          env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"))
         quit_app()
     except Exception:
-        pass  # offline or rate limited: try again next launch
+        say("Couldn't check for updates. Try again in a few minutes.")  # offline, rate limited, etc.
 
 
 def quit_app(*_):
@@ -354,6 +359,8 @@ def started():
     apply()
     tray = pystray.Icon("FischIt", logo(64), "Fisch It", pystray.Menu(
         pystray.MenuItem("Settings", show_panel, default=True),
+        pystray.MenuItem("Check for updates",
+                         lambda *_: threading.Thread(target=update, args=(True,)).start()),
         pystray.MenuItem("Quit", quit_app)))
     tray.run_detached()
     if not cfg["setup_done"]:
@@ -379,14 +386,15 @@ def run(module):
     if CONFIG.exists():
         try:
             saved = json.loads(CONFIG.read_text())
-            if saved.get("schema") != 2:
+            if saved.get("schema") != 3:
                 for key in ("hotkey", "updates", "roblox_only", "schema"):
                     saved.pop(key, None)
             cfg.update(saved)
         except ValueError:
             pass
     core.shape, core.toggle = shape, toggle
-    panel = webview.create_window("Fisch It Settings", html=PAGE, js_api=Settings(),
+    panel = webview.create_window("Fisch It Settings", html=PAGE.replace("</script>", f"fill({json.dumps(dict(cfg, version=VERSION))});</script>"),
+                                  js_api=Settings(),
                                   width=440, height=650, hidden=True,
                                   frameless=True, easy_drag=False, background_color="#14161c")
     panel.events.closing += close_settings
