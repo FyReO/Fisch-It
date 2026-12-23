@@ -135,6 +135,7 @@ def theme():
            f"#bg{{left:50%;transform:translateX(-50%);width:{core.WIDTH}px;height:{core.OPEN}px}}"
            "body.up{display:flex;flex-direction:column-reverse} body.up input{flex:none}"
            "body.up #bg{top:auto;bottom:0}"
+           "#out:empty{display:none} html,body{overflow:clip}"
            "input{transition:background-position .25s ease-out} input::placeholder{transition:color .2s}"
            "body.intro input{background-position:center;caret-color:transparent} body.intro input::placeholder{color:transparent}")
     core.ui.evaluate_js("(document.getElementById('theme')||document.head.appendChild(Object.assign("
