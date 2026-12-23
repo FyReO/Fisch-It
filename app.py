@@ -45,10 +45,14 @@ def layout(height, look=None):
     return x, (top + bar - h if up else top), w, h, up
 
 
-def place(x, y, w, h):
+def place(x, y, w, h, flat=False):
+    """flat: the padded animation window, which must have no shadow, border or rounding."""
     hwnd = user32.FindWindowW(None, core.TITLE)
-    pref = ctypes.c_int(2)
-    ctypes.windll.dwmapi.DwmSetWindowAttribute(wintypes.HWND(hwnd), 33, ctypes.byref(pref), 4)
+    for attr, value in ((2, 1 if flat else 0),                          # shadow / frame drawing
+                        (33, 1 if flat else 2),                         # corner rounding
+                        (34, 0xFFFFFFFE if flat else 0xFFFFFFFF)):      # border color
+        v = ctypes.c_uint(value)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(wintypes.HWND(hwnd), attr, ctypes.byref(v), 4)
     user32.SetWindowPos(hwnd, -1, x, y, w, h, 0x0010)
 
 
@@ -91,7 +95,7 @@ def prepare(look):
     big = (x - m, y - m, w + 2 * m, h + 2 * m)
     args = dict(sharp=snapshot(*big, blur=0), blur=snapshot(x, y, w, h), dark=cfg["opacity"], up=up)
     core.ui.evaluate_js(f"{FX}({json.dumps(args)})")
-    place(*big)
+    place(*big, flat=True)
     return big
 
 
@@ -121,7 +125,7 @@ def preview(look):
         theme()
         big = prepare(look)
         core.ui.show()
-        place(*big)
+        place(*big, flat=True)
         user32.SetForegroundWindow(user32.FindWindowW(None, "Fisch It Settings"))
         while me == run_id:
             play(look["anim"])
@@ -176,7 +180,7 @@ def toggle():
     core.ui.show()
     core.visible = True
     if kind != "none":
-        place(*big)
+        place(*big, flat=True)
     user32.keybd_event(0x12, 0, 0, 0)
     user32.SetForegroundWindow(user32.FindWindowW(None, core.TITLE))
     user32.keybd_event(0x12, 0, 2, 0)
