@@ -59,7 +59,8 @@ def place(x, y, w, h, flat=False):
 def shape(height):
     global run_id
     run_id += 1
-    clip()
+    if not core.visible:
+        return  # a late search result must not bring the bar back
     x, y, w, h, up = layout(height)
     core.ui.evaluate_js(f"document.body.classList.toggle('up',{json.dumps(up)})")
     place(x, y, w, h)
@@ -76,65 +77,25 @@ def backdrop():
     return snapshot(*layout(core.OPEN)[:4])
 
 
-gdi32 = ctypes.windll.gdi32
-gdi32.CreateRoundRectRgn.restype = wintypes.HRGN
-gdi32.CreateRoundRectRgn.argtypes = [ctypes.c_int] * 6
-user32.SetWindowRgn.argtypes = [wintypes.HWND, wintypes.HRGN, wintypes.BOOL]
-
-
-def clip(rect=None, d=0):
-    """Show only this rounded part of the bar window. None shows all of it."""
-    hwnd = user32.FindWindowW(None, core.TITLE)
-    rgn = None
-    if rect:
-        l, t, r, b = (int(v) for v in rect)
-        rgn = gdi32.CreateRoundRectRgn(l, t, r, b, int(d), int(d))
-    user32.SetWindowRgn(hwnd, rgn, True)
+def park():
+    place(-20000, -20000, *layout(core.BAR)[2:4])
 
 
 def animate(kind, me, look):
     x, y, w, h, up = layout(core.BAR, look)
     k = user32.GetDpiForSystem() / 96
-    length = {"bounce": 0.42, "expand": 0.55, "slide": 0.3}.get(kind, 0)
-    back = lambda t: 1 + 2.7 * (t - 1) ** 3 + 1.7 * (t - 1) ** 2  # overshoots, then settles
-    soft = lambda t: 1 - (1 - t) ** 3
+    length, far = {"bounce": (0.45, 70), "slide": (0.25, 36)}.get(kind, (0, 0))
     way = 1 if up else -1
-    start, intro = time.time(), kind == "expand"
+    start = time.time()
     while length and me == run_id:
         t = min(1, (time.time() - start) / length)
-        cw, ch, d, dy = w, h, 16 * k, 0
-        if kind == "bounce":
-            grow = min(1, 0.4 + 0.6 * soft(min(1, t * 1.8)))
-            cw, ch, d = w * grow, h * grow, 16 * k + (1 - grow) * h
-            dy = way * (1 - back(t)) * 28 * k
-        elif kind == "slide":
-            ch, dy = h * soft(min(1, t * 1.6)), way * (1 - back(t)) * 36 * k
-        elif t < 0.4:  # a round search icon pops in
-            size = h * max(0.05, min(1, back(t / 0.4)))
-            cw, ch, d, dy = size, size, size, way * (1 - back(t / 0.4)) * 18 * k
-        else:          # then stretches both ways
-            if intro:
-                core.ui.evaluate_js("document.body.classList.remove('intro')")
-                intro = False
-            p = soft((t - 0.4) / 0.6)
-            cw, d = h + (w - h) * p, h + (16 * k - h) * p
-        clip(((w - cw) / 2, (h - ch) / 2, (w + cw) / 2 + 1, (h + ch) / 2 + 1), d)
-        place(x, y + int(dy), w, h)
+        ease = 1 + 2.7 * (t - 1) ** 3 + 1.7 * (t - 1) ** 2 if kind == "bounce" else 1 - (1 - t) ** 3
+        place(x, y + int(way * (1 - ease) * far * k), w, h)
         if t >= 1:
-            break
+            return
         time.sleep(0.008)
-    if intro:
-        core.ui.evaluate_js("document.body.classList.remove('intro')")
     if me == run_id:
-        clip()
         place(x, y, w, h)
-
-
-def hidden_start(kind):
-    """Before an animation: nothing visible, and the icon centred for the expand style."""
-    if kind != "none":
-        clip((0, 0, 1, 1))
-        core.ui.evaluate_js(f"document.body.classList.toggle('intro', {json.dumps(kind == 'expand')})")
 
 
 def stop_preview():
@@ -143,8 +104,6 @@ def stop_preview():
     if previewing:
         previewing = False
         core.ui.hide()
-        clip()
-        core.ui.evaluate_js("document.body.classList.remove('intro')")
 
 
 def preview(look):
@@ -161,18 +120,12 @@ def preview(look):
         x, y, w, h, up = layout(core.BAR, look)
         core.ui.evaluate_js(f"document.body.classList.toggle('up',{json.dumps(up)}); q.value=''; reset(); "
                             f"document.getElementById('bg').src='{snapshot(*layout(core.OPEN, look)[:4])}'")
-        place(x, y, w, h)
-        hidden_start(look["anim"])
-        core.ui.show()
-        place(x, y, w, h)
+        animate(look["anim"], me, look)
         user32.SetForegroundWindow(user32.FindWindowW(None, "Fisch It Settings"))
         time.sleep(0.1)
         while me == run_id:
             animate(look["anim"], me, look)
             time.sleep(1.5)
-            if me == run_id:
-                hidden_start(look["anim"])
-                time.sleep(0.15)
 
     threading.Thread(target=loop, daemon=True).start()
 
@@ -204,21 +157,16 @@ def toggle():
     core.game = user32.GetForegroundWindow()
     theme()
     core.ui.evaluate_js(f"document.getElementById('bg').src='{backdrop()}'; q.value=''; hist=[]; reset()")
-    shape(core.BAR)
+    core.ui.evaluate_js(f"document.body.classList.toggle('up',{json.dumps(layout(core.BAR)[4])})")
     kind = cfg["anim"]
-    me = run_id
-    x, y, w, h, _ = layout(core.BAR)
-    hidden_start(kind)
-    core.ui.show()
+    global run_id
+    run_id += 1
     core.visible = True
-    place(x, y, w, h)
+    animate(kind, run_id, cfg)
     user32.keybd_event(0x12, 0, 0, 0)
     user32.SetForegroundWindow(user32.FindWindowW(None, core.TITLE))
     user32.keybd_event(0x12, 0, 2, 0)
     core.ui.evaluate_js("q.focus()")
-    if kind != "none":
-        time.sleep(0.07)  # let the page paint while still invisible (no black flash)
-        animate(kind, me, cfg)
 
 
 def apply():
@@ -286,7 +234,6 @@ class Settings:
         panel.hide()
         core.ui.show()
         time.sleep(0.3)
-        shape(core.BAR)
         k = user32.GetDpiForSystem() / 96
         pt = wintypes.POINT()
         while not user32.GetAsyncKeyState(1) & 0x8000:
@@ -314,7 +261,7 @@ input[type=checkbox]:checked{background:#30d158} input[type=checkbox]:checked::a
 <div class="pywebview-drag-region"><h2 id="t">Settings</h2><button id="x" onclick="pywebview.api.close()">✕</button></div><p id="v"></p>Position<div class="g" id="pos"></div>
 <label><span>Move anywhere (click to drop)</span><button id="drag">Place it</button></label>
 <label>Keybind<input id="hotkey" value="shift+f" readonly></label>
-<label>Animation<select id="anim"><option value="bounce">Elastic bounce</option><option value="expand">Icon expand</option><option value="slide">Slide in</option><option value="none">None</option></select></label>
+<label>Animation<select id="anim"><option value="bounce">Elastic drop</option><option value="slide">Slide in</option><option value="none">None</option></select></label>
 <label>Glass darkness<input type="range" id="opacity" min="0.4" max="0.95" step="0.01"></label>
 <label>Start when PC boots<input type="checkbox" id="autostart"></label>
 <label>Only open while Roblox is running<input type="checkbox" id="roblox_only" checked></label>
@@ -338,7 +285,7 @@ $('anim').onchange = send; $('opacity').onchange = send;
 
 def update(manual=False):
     """Swap in the newest GitHub release, then restart. manual: asked for from the tray."""
-    say = lambda text: tray.notify(text, "Fisch It") if manual else None
+    say = lambda text: user32.MessageBoxW(0, text, "Fisch It", 0x40040) if manual else None
     if not (REPO and getattr(sys, "frozen", False)):
         return say("Updates only work in the released exe.")
     if not (manual or cfg["updates"]):
@@ -356,13 +303,14 @@ def update(manual=False):
             return say("The download was incomplete. Please try again.")
         say(f"Installing {rel['tag_name']}, restarting...")
         bat = HOME / "update.bat"
-        bat.write_text(f'@echo off\n:retry\ntimeout /t 2 >nul\nmove /y "{new}" "{sys.executable}" >nul || goto retry\n'
+        bat.write_text(f'@echo off\n:retry\nping -n 3 127.0.0.1 >nul\nmove /y "{new}" "{sys.executable}" >nul || goto retry\n'
                        f'start "" "{sys.executable}"\n')
         subprocess.Popen(["cmd", "/c", str(bat)], creationflags=0x08000000,
                          env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"))
         quit_app()
-    except Exception:
-        say("Couldn't check for updates. Try again in a few minutes.")  # offline, rate limited, etc.
+        os._exit(0)
+    except Exception as error:
+        say(f"Update failed: {error}")  # offline, rate limited, etc.
 
 
 def quit_app(*_):
@@ -381,8 +329,20 @@ def close_settings():
         return False
 
 
+def keep_bar_alive():
+    core.ui.show()
+    hwnd = user32.FindWindowW(None, core.TITLE)
+    park()
+    user32.ShowWindow(hwnd, 0)
+    style = user32.GetWindowLongW(hwnd, -20)
+    user32.SetWindowLongW(hwnd, -20, (style | 0x80) & ~0x40000)  # tool window: no taskbar button
+    user32.ShowWindow(hwnd, 8)
+    core.ui.hide, core.ui.show = park, lambda: None
+
+
 def started():
     global tray
+    keep_bar_alive()
     apply()
     tray = pystray.Icon("FischIt", logo(64), "Fisch It", pystray.Menu(
         pystray.MenuItem("Settings", show_panel, default=True),
@@ -418,6 +378,8 @@ def run(module):
                 for key in ("hotkey", "updates", "roblox_only", "schema"):
                     saved.pop(key, None)
             cfg.update(saved)
+            if cfg["anim"] == "expand":
+                cfg["anim"] = "bounce"
         except ValueError:
             pass
     core.shape, core.toggle = shape, toggle
