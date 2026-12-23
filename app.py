@@ -9,10 +9,10 @@ from version import VERSION, REPO
 
 HOME = Path(os.environ["LOCALAPPDATA"]) / "FischIt"
 CONFIG, EXE = HOME / "settings.json", HOME / "FischIt.exe"
-cfg = {"hotkey": "shift+f", "x": 0.5, "y": 0.03, "accent": "#8fd0ff", "tint": "#0e1016",
-       "opacity": 0.68, "anim": "bounce", "autostart": False, "roblox_only": False,
+cfg = {"hotkey": "shift+f", "x": 0.5, "y": 0.03, "opacity": 0.68, "anim": "bounce", "autostart": False, "roblox_only": True,
        "updates": True, "setup_done": False}
 user32 = ctypes.windll.user32
+user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND] + [ctypes.c_int] * 4 + [wintypes.UINT]
 core = panel = tray = hook = None
 quitting = False
 
@@ -56,13 +56,15 @@ def shape(height):
     place(x, y, w, h)
 
 
-def backdrop():
-    x, y, w, h, _ = layout(core.OPEN)
-    img = ImageGrab.grab(bbox=(x, y, x + w, y + h)).convert("RGB")
-    img = img.resize((core.WIDTH, core.OPEN)).filter(ImageFilter.GaussianBlur(18))
+def snapshot(x, y, w, h):
+    img = ImageGrab.grab(bbox=(x, y, x + w, y + h)).convert("RGB").filter(ImageFilter.GaussianBlur(20))
     buf = core.io.BytesIO()
-    img.save(buf, "JPEG", quality=92)
+    img.save(buf, "JPEG", quality=90)
     return "data:image/jpeg;base64," + core.base64.b64encode(buf.getvalue()).decode()
+
+
+def backdrop():
+    return snapshot(*layout(core.OPEN)[:4])
 
 
 def animate():
@@ -70,26 +72,25 @@ def animate():
     kind = cfg["anim"]
     if kind == "none":
         return place(x, y, w, h)
-    start, length = time.time(), 0.38
+    start, length = time.time(), 0.45
     while (t := (time.time() - start) / length) < 1:
         back = 1 + 2.7 * (t - 1) ** 3 + 1.7 * (t - 1) ** 2  # overshoots, then settles
         soft = 1 - (1 - t) ** 3
-        cw, dy = w, 0
+        cw, ch, dy = w, h, 0
         if kind == "bounce":
-            cw = int(w * (0.8 + 0.2 * back))
+            cw, ch = int(w * (0.55 + 0.45 * back)), int(h * (0.55 + 0.45 * back))
         elif kind == "expand":   # square search icon first, then grows both ways
             p = max(0, (t - 0.3) / 0.7)
             cw = int(h + (w - h) * (1 - (1 - p) ** 3))
         elif kind == "slide":
             dy = int((1 - soft) * 60) * (1 if up else -1)
-        place(x + (w - cw) // 2, y + dy, cw, h)
+        place(x + (w - cw) // 2, y + dy + (h - ch) // 2, cw, ch)
         time.sleep(0.01)
     place(x, y, w, h)
 
 
 def theme():
-    r, g, b = (int(cfg["tint"][i:i + 2], 16) for i in (1, 3, 5))
-    css = (f"a{{color:{cfg['accent']}}} body::before{{background:rgba({r},{g},{b},{cfg['opacity']})}}"
+    css = (f"body::before{{background:linear-gradient(160deg,rgba(60,66,84,{cfg['opacity'] - .15}),rgba(14,16,22,{cfg['opacity']}))}}"
            f"#bg{{left:50%;transform:translateX(-50%);width:{core.WIDTH}px;height:{core.OPEN}px}}"
            "body.up{display:flex;flex-direction:column-reverse} body.up input{flex:none}"
            "body.up #bg{top:auto;bottom:0}")
@@ -143,7 +144,26 @@ def apply():
     CONFIG.write_text(json.dumps(cfg))
 
 
+def show_panel(*_):
+    k = user32.GetDpiForSystem() / 96
+    sw, sh = screen()
+    w, h = int(440 * k), min(int(650 * k), sh - 40)
+    x, y = (sw - w) // 2, (sh - h) // 2
+    panel.hide()
+    time.sleep(0.15)  # so the blur does not capture the old window
+    panel.evaluate_js(f"document.body.style.backgroundImage='linear-gradient(160deg,rgba(60,66,84,.62),rgba(14,16,22,.82)),url({snapshot(x, y, w, h)})'")
+    panel.show()
+    hwnd = user32.FindWindowW(None, "Fisch It Settings")
+    pref = ctypes.c_int(2)
+    ctypes.windll.dwmapi.DwmSetWindowAttribute(wintypes.HWND(hwnd), 33, ctypes.byref(pref), 4)
+    user32.SetWindowPos(hwnd, 0, x, y, w, h, 0x0004)
+    user32.SetForegroundWindow(hwnd)
+
+
 class Settings:
+    def close(self):
+        panel.hide()
+
     def load(self):
         return dict(cfg, version=VERSION)
 
@@ -166,27 +186,31 @@ class Settings:
         cfg["x"], cfg["y"] = pt.x / screen()[0], max(0, pt.y - 20) / screen()[1]
         core.ui.hide()
         apply()
-        panel.show()
+        show_panel()
         return [cfg["x"], cfg["y"]]
 
 
 PAGE = r"""<!doctype html><meta charset="utf-8"><style>
-body{margin:0;padding:22px 26px;background:#14161c;color:#eef;font:14px 'Segoe UI',sans-serif}
-h2{margin:0 0 4px} p{color:#99a;margin:0 0 14px} label{display:flex;justify-content:space-between;align-items:center;margin:11px 0}
-input,select,button{font:inherit;background:#242833;color:#fff;border:0;border-radius:8px;padding:6px 10px}
-input[type=color]{padding:2px;width:48px;height:30px} button{cursor:pointer} #save{width:100%;margin-top:14px;background:#0a84ff;padding:10px}
-.g{display:grid;grid-template-columns:repeat(3,1fr);gap:6px} .g button.on{background:#0a84ff}</style>
-<h2 id="t">Settings</h2><p id="v"></p>Position<div class="g" id="pos"></div>
+html{background:#14161c} body{margin:0;min-height:100vh;box-sizing:border-box;padding:20px 24px;color:#fff;font:14px 'Segoe UI Variable Text','Segoe UI',sans-serif;background-size:cover}
+.pywebview-drag-region{display:flex;justify-content:space-between;align-items:center;cursor:default} h2{margin:0;font-size:21px;font-weight:600} p{color:#ffffff80;margin:2px 0 14px}
+label{display:flex;justify-content:space-between;align-items:center;margin:0;padding:8px 2px;border-bottom:1px solid #ffffff14}
+input,select,button{font:inherit;color:#fff;background:#ffffff14;border:1px solid #ffffff1f;box-shadow:inset 0 1px 0 #ffffff24;border-radius:12px;padding:6px 12px;outline:0}
+button{cursor:pointer;transition:.15s} button:hover{background:#ffffff2b} option{background:#242833}
+#x{border-radius:50%;width:30px;height:30px;padding:0} input[type=checkbox]{appearance:none;width:42px;height:24px;padding:0;position:relative;cursor:pointer}
+input[type=checkbox]::after{content:"";position:absolute;width:18px;height:18px;left:2px;top:2px;border-radius:50%;background:#fff;transition:.2s}
+input[type=checkbox]:checked{background:#30d158} input[type=checkbox]:checked::after{left:20px}
+#save{width:100%;margin-top:14px;background:#0a84ff;padding:10px;font-weight:600}
+.g{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin:6px 0} .g button.on{background:#0a84ff}</style>
+<div class="pywebview-drag-region"><h2 id="t">Settings</h2><button id="x" onclick="pywebview.api.close()">✕</button></div><p id="v"></p>Position<div class="g" id="pos"></div>
 <label><span>Move anywhere (click to drop)</span><button id="drag">Place it</button></label>
 <label>Keybind<input id="hotkey" readonly></label>
 <label>Animation<select id="anim"><option value="bounce">Elastic bounce</option><option value="expand">Icon expand</option><option value="slide">Slide in</option><option value="none">None</option></select></label>
-<label>Link color<input type="color" id="accent"></label><label>Glass color<input type="color" id="tint"></label>
 <label>Glass darkness<input type="range" id="opacity" min="0.4" max="0.95" step="0.01"></label>
 <label>Start when PC boots<input type="checkbox" id="autostart"></label>
 <label>Only open while Roblox is running<input type="checkbox" id="roblox_only"></label>
 <label>Update automatically<input type="checkbox" id="updates"></label>
 <button id="save">Save</button><script>
-const $ = id => document.getElementById(id), keys = ['hotkey','anim','accent','tint','opacity'], checks = ['autostart','roblox_only','updates'];
+const $ = id => document.getElementById(id), keys = ['hotkey','anim','opacity'], checks = ['autostart','roblox_only','updates'];
 let x, y;
 const spots = [['Top left',.17,.03],['Top center',.5,.03],['Top right',.83,.03],['Bottom left',.17,.9],['Bottom center',.5,.9],['Bottom right',.83,.9]];
 function mark(){ [...$('pos').children].forEach((b,i)=>b.classList.toggle('on', spots[i][1]===x && spots[i][2]===y)); }
@@ -244,11 +268,11 @@ def started():
     global tray
     apply()
     tray = pystray.Icon("FischIt", logo(64), "Fisch It", pystray.Menu(
-        pystray.MenuItem("Settings", lambda *_: panel.show(), default=True),
+        pystray.MenuItem("Settings", show_panel, default=True),
         pystray.MenuItem("Quit", quit_app)))
     tray.run_detached()
     if not cfg["setup_done"]:
-        panel.show()
+        show_panel()
     update()
 
 
@@ -274,6 +298,7 @@ def run(module):
             pass
     core.shape, core.toggle = shape, toggle
     panel = webview.create_window("Fisch It Settings", html=PAGE, js_api=Settings(),
-                                  width=420, height=720, hidden=True)
+                                  width=440, height=650, hidden=True,
+                                  frameless=True, easy_drag=False, background_color="#14161c")
     panel.events.closing += close_settings
     webview.start(started, private_mode=False)
