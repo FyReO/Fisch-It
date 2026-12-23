@@ -10,7 +10,8 @@ from version import VERSION, REPO
 HOME = Path(os.environ["LOCALAPPDATA"]) / "FischIt"
 CONFIG, EXE = HOME / "settings.json", HOME / "FischIt.exe"
 cfg = {"hotkey": "shift+f", "x": 0.5, "y": 0.03, "opacity": 0.68, "anim": "bounce", "autostart": False, "roblox_only": True,
-       "updates": True, "setup_done": False}
+       "updates": True, "setup_done": False, "schema": 2}
+M, run_id, previewing = 40, 0, False
 user32 = ctypes.windll.user32
 user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND] + [ctypes.c_int] * 4 + [wintypes.UINT]
 core = panel = tray = hook = None
@@ -32,13 +33,14 @@ def screen():
     return user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
 
 
-def layout(height):
+def layout(height, look=None):
+    look = look or cfg
     """Physical x, y, w, h and whether results open upward."""
     k = user32.GetDpiForSystem() / 96
     sw, sh = screen()
     w, h, bar = int(core.WIDTH * k), int(height * k), int(core.BAR * k)
-    x = max(0, min(sw - w, int(cfg["x"] * sw - w / 2)))
-    top = max(0, min(sh - bar, int(cfg["y"] * sh)))
+    x = max(0, min(sw - w, int(look["x"] * sw - w / 2)))
+    top = max(0, min(sh - bar, int(look["y"] * sh)))
     up = top > sh * 0.55
     return x, (top + bar - h if up else top), w, h, up
 
@@ -51,13 +53,16 @@ def place(x, y, w, h):
 
 
 def shape(height):
+    global run_id
+    run_id += 1
+    core.ui.evaluate_js("document.getElementById('fx')?.remove()")
     x, y, w, h, up = layout(height)
     core.ui.evaluate_js(f"document.body.classList.toggle('up',{json.dumps(up)})")
     place(x, y, w, h)
 
 
-def snapshot(x, y, w, h):
-    img = ImageGrab.grab(bbox=(x, y, x + w, y + h)).convert("RGB").filter(ImageFilter.GaussianBlur(20))
+def snapshot(x, y, w, h, blur=20):
+    img = ImageGrab.grab(bbox=(x, y, x + w, y + h)).convert("RGB").filter(ImageFilter.GaussianBlur(blur))
     buf = core.io.BytesIO()
     img.save(buf, "JPEG", quality=90)
     return "data:image/jpeg;base64," + core.base64.b64encode(buf.getvalue()).decode()
@@ -67,33 +72,82 @@ def backdrop():
     return snapshot(*layout(core.OPEN)[:4])
 
 
-def animate():
-    x, y, w, h, up = layout(core.BAR)
-    kind = cfg["anim"]
-    if kind == "none":
-        return place(x, y, w, h)
-    start, length = time.time(), 0.45
-    while (t := (time.time() - start) / length) < 1:
-        back = 1 + 2.7 * (t - 1) ** 3 + 1.7 * (t - 1) ** 2  # overshoots, then settles
-        soft = 1 - (1 - t) ** 3
-        cw, ch, dy = w, h, 0
-        if kind == "bounce":
-            cw, ch = int(w * (0.55 + 0.45 * back)), int(h * (0.55 + 0.45 * back))
-        elif kind == "expand":   # square search icon first, then grows both ways
-            p = max(0, (t - 0.3) / 0.7)
-            cw = int(h + (w - h) * (1 - (1 - p) ** 3))
-        elif kind == "slide":
-            dy = int((1 - soft) * 60) * (1 if up else -1)
-        place(x + (w - cw) // 2, y + dy + (h - ch) // 2, cw, ch)
-        time.sleep(0.01)
-    place(x, y, w, h)
+# The window holds still while CSS animates a pill over a snapshot of the screen (smooth, no resizing).
+DURATION = {"bounce": 0.42, "expand": 0.6, "slide": 0.3, "none": 0}
+FX = r"""(a => {
+  document.getElementById('fx')?.remove();
+  const f = document.createElement('div'); f.id = 'fx'; f.style.backgroundImage = `url(${a.sharp})`;
+  f.innerHTML = '<div id="pill"><svg width="20" height="20" fill="none" stroke="#c9ccd6" stroke-width="2"><circle cx="8.5" cy="8.5" r="6.5"/><path d="M13.5 13.5 18 18"/></svg><span>Search Fisch wiki...</span></div>';
+  f.firstChild.style.backgroundImage = `linear-gradient(rgba(36,40,52,${a.dark}),rgba(20,23,32,${a.dark})),url(${a.blur})`;
+  f.style.setProperty('--d', a.up ? '30px' : '-30px');
+  document.body.append(f);
+})"""
+
+
+def prepare(look):
+    """Call while the bar is hidden. Returns the padded window rectangle."""
+    x, y, w, h, up = layout(core.BAR, look)
+    m = int(M * user32.GetDpiForSystem() / 96)
+    big = (x - m, y - m, w + 2 * m, h + 2 * m)
+    args = dict(sharp=snapshot(*big, blur=0), blur=snapshot(x, y, w, h), dark=cfg["opacity"], up=up)
+    core.ui.evaluate_js(f"{FX}({json.dumps(args)})")
+    place(*big)
+    return big
+
+
+def play(kind):
+    core.ui.evaluate_js("{const p=document.getElementById('pill'); if(p){p.className=''; void p.offsetWidth; "
+                        f"p.className='{kind}';}}}}")
+
+
+def stop_preview():
+    global run_id, previewing
+    run_id += 1
+    if previewing:
+        previewing = False
+        core.ui.hide()
+
+
+def preview(look):
+    global run_id, previewing
+    run_id += 1
+    me, previewing = run_id, True
+
+    def loop():
+        core.ui.hide()
+        time.sleep(0.12)
+        if me != run_id:
+            return
+        theme()
+        big = prepare(look)
+        core.ui.show()
+        place(*big)
+        user32.SetForegroundWindow(user32.FindWindowW(None, "Fisch It Settings"))
+        while me == run_id:
+            play(look["anim"])
+            time.sleep(1.8)
+
+    threading.Thread(target=loop, daemon=True).start()
 
 
 def theme():
     css = (f"body::before{{background:linear-gradient(160deg,rgba(60,66,84,{cfg['opacity'] - .15}),rgba(14,16,22,{cfg['opacity']}))}}"
            f"#bg{{left:50%;transform:translateX(-50%);width:{core.WIDTH}px;height:{core.OPEN}px}}"
            "body.up{display:flex;flex-direction:column-reverse} body.up input{flex:none}"
-           "body.up #bg{top:auto;bottom:0}")
+           "body.up #bg{top:auto;bottom:0}"
+           "#fx{position:fixed;inset:0;z-index:20;background-size:100% 100%}"
+           "#pill{position:absolute;top:40px;bottom:40px;left:40px;right:40px;border-radius:8px;overflow:hidden;background-size:cover;display:flex;align-items:center;gap:12px;padding-left:18px;white-space:nowrap;box-shadow:inset 0 0 0 1px #ffffff30,inset 0 1px 1px #ffffff70;opacity:0}"
+           "#pill svg{flex:none} #pill span{font-size:19px;color:#ffffff80}"
+           "#pill.none{opacity:1}"
+           "#pill.bounce{animation:pop .42s cubic-bezier(.25,.9,.35,1) both}"
+           "#pill.slide{animation:slide .3s cubic-bezier(.2,.9,.3,1.25) both}"
+           "#pill.expand{animation:grow .6s cubic-bezier(.3,.8,.3,1) both} #pill.expand span{animation:late .6s both}"
+           "@keyframes pop{0%{opacity:0;transform:scale(.55)}45%{opacity:1;transform:scale(1.07)}72%{transform:scale(.98)}100%{opacity:1;transform:none}}"
+           "@keyframes slide{from{opacity:0;transform:translateY(var(--d))}to{opacity:1;transform:none}}"
+           "@keyframes grow{0%{opacity:0;left:calc(50% - 28px);right:calc(50% - 28px);border-radius:28px;transform:scale(.2)}"
+           "22%{opacity:1;transform:scale(1.18)}36%{left:calc(50% - 28px);right:calc(50% - 28px);border-radius:28px;transform:scale(1)}"
+           "80%{left:32px;right:32px;border-radius:22px}100%{opacity:1;left:40px;right:40px;border-radius:8px}}"
+           "@keyframes late{0%,55%{opacity:0}100%{opacity:1}}")
     core.ui.evaluate_js("(document.getElementById('theme')||document.head.appendChild(Object.assign("
                         f"document.createElement('style'),{{id:'theme'}}))).textContent={json.dumps(css)}")
 
@@ -105,6 +159,8 @@ def roblox_running():
 
 
 def toggle():
+    if previewing:
+        return
     if core.visible:
         return core.Api().hide()
     if cfg["roblox_only"] and not roblox_running():
@@ -113,13 +169,25 @@ def toggle():
     theme()
     core.ui.evaluate_js(f"document.getElementById('bg').src='{backdrop()}'; q.value=''; hist=[]; reset()")
     shape(core.BAR)
+    kind = cfg["anim"]
+    if kind != "none":
+        big = prepare(cfg)
+    me = run_id
     core.ui.show()
     core.visible = True
-    animate()
+    if kind != "none":
+        place(*big)
     user32.keybd_event(0x12, 0, 0, 0)
     user32.SetForegroundWindow(user32.FindWindowW(None, core.TITLE))
     user32.keybd_event(0x12, 0, 2, 0)
     core.ui.evaluate_js("q.focus()")
+    if kind == "none":
+        return shape(core.BAR)
+    time.sleep(0.03)
+    play(kind)
+    time.sleep(DURATION.get(kind, 0.5) + 0.03)
+    if me == run_id and core.visible:  # not typing results or closed meanwhile
+        shape(core.BAR)
 
 
 def apply():
@@ -158,25 +226,35 @@ def show_panel(*_):
     ctypes.windll.dwmapi.DwmSetWindowAttribute(wintypes.HWND(hwnd), 33, ctypes.byref(pref), 4)
     user32.SetWindowPos(hwnd, 0, x, y, w, h, 0x0004)
     user32.SetForegroundWindow(hwnd)
+    if core.visible:
+        core.Api().hide()
+    panel.evaluate_js(f"fill({json.dumps(dict(cfg, version=VERSION))})")
+    preview(dict(cfg))
 
 
 class Settings:
     def close(self):
+        stop_preview()
         panel.hide()
 
-    def load(self):
-        return dict(cfg, version=VERSION)
+    def preview(self, x, y, anim, opacity):
+        cfg_now = dict(cfg, x=x, y=y, anim=anim)
+        cfg["opacity"] = opacity
+        preview(cfg_now)
 
     def save(self, new):
         cfg.update(new, setup_done=True)
         apply()
+        stop_preview()
         panel.hide()
 
     def drag(self):
         """The bar follows the mouse until the next click."""
+        stop_preview()
         panel.hide()
         core.ui.show()
         time.sleep(0.3)
+        shape(core.BAR)
         k = user32.GetDpiForSystem() / 96
         pt = wintypes.POINT()
         while not user32.GetAsyncKeyState(1) & 0x8000:
@@ -214,13 +292,15 @@ const $ = id => document.getElementById(id), keys = ['hotkey','anim','opacity'],
 let x, y;
 const spots = [['Top left',.17,.03],['Top center',.5,.03],['Top right',.83,.03],['Bottom left',.17,.9],['Bottom center',.5,.9],['Bottom right',.83,.9]];
 function mark(){ [...$('pos').children].forEach((b,i)=>b.classList.toggle('on', spots[i][1]===x && spots[i][2]===y)); }
-for (const [n,a,b] of spots){ const el=document.createElement('button'); el.textContent=n; el.onclick=()=>{x=a;y=b;mark()}; $('pos').append(el); }
+for (const [n,a,b] of spots){ const el=document.createElement('button'); el.textContent=n; el.onclick=()=>{x=a;y=b;mark();send()}; $('pos').append(el); }
 $('hotkey').onkeydown = e => { e.preventDefault(); if (['Control','Shift','Alt','Meta','Escape'].includes(e.key)) return;
   e.target.value = [e.ctrlKey&&'ctrl', e.altKey&&'alt', e.shiftKey&&'shift', e.code.replace(/^(Key|Digit)/,'').toLowerCase()].filter(Boolean).join('+'); };
 $('drag').onclick = async () => { [x,y] = await pywebview.api.drag(); mark(); };
 $('save').onclick = () => { const o={x,y}; keys.forEach(k=>o[k]=$(k).value); o.opacity=+o.opacity; checks.forEach(k=>o[k]=$(k).checked); pywebview.api.save(o); };
-addEventListener('pywebviewready', async () => { const c = await pywebview.api.load(); keys.forEach(k=>$(k).value=c[k]); checks.forEach(k=>$(k).checked=c[k]);
-  x=c.x; y=c.y; mark(); $('v').textContent='Version '+c.version; if(!c.setup_done){ $('t').textContent='Welcome to Fisch It'; $('save').textContent='Finish setup'; } });
+function send(){ pywebview.api.preview(x, y, $('anim').value, +$('opacity').value); }
+function fill(c){ keys.forEach(k=>$(k).value=c[k]); checks.forEach(k=>$(k).checked=c[k]); x=c.x; y=c.y; mark();
+  $('v').textContent='Version '+c.version; if(!c.setup_done){ $('t').textContent='Welcome to Fisch It'; $('save').textContent='Finish setup'; } }
+$('anim').onchange = send; $('opacity').onchange = send;
 </script>"""
 
 
@@ -260,6 +340,7 @@ def quit_app(*_):
 
 def close_settings():
     if not quitting:
+        stop_preview()
         panel.hide()
         return False
 
@@ -293,7 +374,11 @@ def run(module):
         os._exit(0)
     if CONFIG.exists():
         try:
-            cfg.update(json.loads(CONFIG.read_text()))
+            saved = json.loads(CONFIG.read_text())
+            if saved.get("schema") != 2:
+                for key in ("hotkey", "updates", "roblox_only", "schema"):
+                    saved.pop(key, None)
+            cfg.update(saved)
         except ValueError:
             pass
     core.shape, core.toggle = shape, toggle
