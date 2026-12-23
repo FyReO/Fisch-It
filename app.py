@@ -1,0 +1,279 @@
+"""Settings, setup, animations, tray, autostart and updates."""
+import ctypes, json, os, shutil, subprocess, sys, threading, time, urllib.request, winreg
+from ctypes import wintypes
+from pathlib import Path
+
+import keyboard, pystray, webview
+from PIL import Image, ImageDraw, ImageFilter, ImageGrab
+from version import VERSION, REPO
+
+HOME = Path(os.environ["LOCALAPPDATA"]) / "FischIt"
+CONFIG, EXE = HOME / "settings.json", HOME / "FischIt.exe"
+cfg = {"hotkey": "shift+f", "x": 0.5, "y": 0.03, "accent": "#8fd0ff", "tint": "#0e1016",
+       "opacity": 0.68, "anim": "bounce", "autostart": False, "roblox_only": False,
+       "updates": True, "setup_done": False}
+user32 = ctypes.windll.user32
+core = panel = tray = hook = None
+quitting = False
+
+
+def logo(size):
+    img = Image.new("RGBA", (256, 256))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle((8, 8, 248, 248), 60, fill="#14233f")
+    d.ellipse((52, 52, 168, 168), outline="#8fd0ff", width=18)
+    d.line((154, 154, 204, 204), fill="#8fd0ff", width=22)
+    d.ellipse((80, 92, 130, 128), fill="white")              # fish body
+    d.polygon([(124, 110), (148, 90), (148, 130)], fill="white")  # tail
+    return img.resize((size, size))
+
+
+def screen():
+    return user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
+
+
+def layout(height):
+    """Physical x, y, w, h and whether results open upward."""
+    k = user32.GetDpiForSystem() / 96
+    sw, sh = screen()
+    w, h, bar = int(core.WIDTH * k), int(height * k), int(core.BAR * k)
+    x = max(0, min(sw - w, int(cfg["x"] * sw - w / 2)))
+    top = max(0, min(sh - bar, int(cfg["y"] * sh)))
+    up = top > sh * 0.55
+    return x, (top + bar - h if up else top), w, h, up
+
+
+def place(x, y, w, h):
+    hwnd = user32.FindWindowW(None, core.TITLE)
+    pref = ctypes.c_int(2)
+    ctypes.windll.dwmapi.DwmSetWindowAttribute(wintypes.HWND(hwnd), 33, ctypes.byref(pref), 4)
+    user32.SetWindowPos(hwnd, -1, x, y, w, h, 0x0010)
+
+
+def shape(height):
+    x, y, w, h, up = layout(height)
+    core.ui.evaluate_js(f"document.body.classList.toggle('up',{json.dumps(up)})")
+    place(x, y, w, h)
+
+
+def backdrop():
+    x, y, w, h, _ = layout(core.OPEN)
+    img = ImageGrab.grab(bbox=(x, y, x + w, y + h)).convert("RGB")
+    img = img.resize((core.WIDTH, core.OPEN)).filter(ImageFilter.GaussianBlur(18))
+    buf = core.io.BytesIO()
+    img.save(buf, "JPEG", quality=92)
+    return "data:image/jpeg;base64," + core.base64.b64encode(buf.getvalue()).decode()
+
+
+def animate():
+    x, y, w, h, up = layout(core.BAR)
+    kind = cfg["anim"]
+    if kind == "none":
+        return place(x, y, w, h)
+    start, length = time.time(), 0.38
+    while (t := (time.time() - start) / length) < 1:
+        back = 1 + 2.7 * (t - 1) ** 3 + 1.7 * (t - 1) ** 2  # overshoots, then settles
+        soft = 1 - (1 - t) ** 3
+        cw, dy = w, 0
+        if kind == "bounce":
+            cw = int(w * (0.8 + 0.2 * back))
+        elif kind == "expand":   # square search icon first, then grows both ways
+            p = max(0, (t - 0.3) / 0.7)
+            cw = int(h + (w - h) * (1 - (1 - p) ** 3))
+        elif kind == "slide":
+            dy = int((1 - soft) * 60) * (1 if up else -1)
+        place(x + (w - cw) // 2, y + dy, cw, h)
+        time.sleep(0.01)
+    place(x, y, w, h)
+
+
+def theme():
+    r, g, b = (int(cfg["tint"][i:i + 2], 16) for i in (1, 3, 5))
+    css = (f"a{{color:{cfg['accent']}}} body::before{{background:rgba({r},{g},{b},{cfg['opacity']})}}"
+           f"#bg{{left:50%;transform:translateX(-50%);width:{core.WIDTH}px;height:{core.OPEN}px}}"
+           "body.up{display:flex;flex-direction:column-reverse} body.up input{flex:none}"
+           "body.up #bg{top:auto;bottom:0}")
+    core.ui.evaluate_js("(document.getElementById('theme')||document.head.appendChild(Object.assign("
+                        f"document.createElement('style'),{{id:'theme'}}))).textContent={json.dumps(css)}")
+
+
+def roblox_running():
+    out = subprocess.run('tasklist /FI "IMAGENAME eq RobloxPlayerBeta.exe"', capture_output=True,
+                         text=True, creationflags=0x08000000).stdout
+    return "RobloxPlayerBeta" in out
+
+
+def toggle():
+    if core.visible:
+        return core.Api().hide()
+    if cfg["roblox_only"] and not roblox_running():
+        return
+    core.game = user32.GetForegroundWindow()
+    theme()
+    core.ui.evaluate_js(f"document.getElementById('bg').src='{backdrop()}'; q.value=''; hist=[]; reset()")
+    shape(core.BAR)
+    core.ui.show()
+    core.visible = True
+    animate()
+    user32.keybd_event(0x12, 0, 0, 0)
+    user32.SetForegroundWindow(user32.FindWindowW(None, core.TITLE))
+    user32.keybd_event(0x12, 0, 2, 0)
+    core.ui.evaluate_js("q.focus()")
+
+
+def apply():
+    global hook
+    if hook:
+        keyboard.remove_hotkey(hook)
+    try:
+        hook = keyboard.add_hotkey(cfg["hotkey"], toggle)
+    except ValueError:
+        cfg["hotkey"] = "shift+f"
+        hook = keyboard.add_hotkey("shift+f", toggle)
+    run = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run",
+                         0, winreg.KEY_SET_VALUE)
+    if cfg["autostart"] and getattr(sys, "frozen", False):
+        winreg.SetValueEx(run, "FischIt", 0, winreg.REG_SZ, f'"{sys.executable}"')
+    else:
+        try:
+            winreg.DeleteValue(run, "FischIt")
+        except FileNotFoundError:
+            pass
+    HOME.mkdir(exist_ok=True)
+    CONFIG.write_text(json.dumps(cfg))
+
+
+class Settings:
+    def load(self):
+        return dict(cfg, version=VERSION)
+
+    def save(self, new):
+        cfg.update(new, setup_done=True)
+        apply()
+        panel.hide()
+
+    def drag(self):
+        """The bar follows the mouse until the next click."""
+        panel.hide()
+        core.ui.show()
+        time.sleep(0.3)
+        k = user32.GetDpiForSystem() / 96
+        pt = wintypes.POINT()
+        while not user32.GetAsyncKeyState(1) & 0x8000:
+            user32.GetCursorPos(ctypes.byref(pt))
+            place(pt.x - int(core.WIDTH * k / 2), pt.y - 20, int(core.WIDTH * k), int(core.BAR * k))
+            time.sleep(0.01)
+        cfg["x"], cfg["y"] = pt.x / screen()[0], max(0, pt.y - 20) / screen()[1]
+        core.ui.hide()
+        apply()
+        panel.show()
+        return [cfg["x"], cfg["y"]]
+
+
+PAGE = r"""<!doctype html><meta charset="utf-8"><style>
+body{margin:0;padding:22px 26px;background:#14161c;color:#eef;font:14px 'Segoe UI',sans-serif}
+h2{margin:0 0 4px} p{color:#99a;margin:0 0 14px} label{display:flex;justify-content:space-between;align-items:center;margin:11px 0}
+input,select,button{font:inherit;background:#242833;color:#fff;border:0;border-radius:8px;padding:6px 10px}
+input[type=color]{padding:2px;width:48px;height:30px} button{cursor:pointer} #save{width:100%;margin-top:14px;background:#0a84ff;padding:10px}
+.g{display:grid;grid-template-columns:repeat(3,1fr);gap:6px} .g button.on{background:#0a84ff}</style>
+<h2 id="t">Settings</h2><p id="v"></p>Position<div class="g" id="pos"></div>
+<label><span>Move anywhere (click to drop)</span><button id="drag">Place it</button></label>
+<label>Keybind<input id="hotkey" readonly></label>
+<label>Animation<select id="anim"><option value="bounce">Elastic bounce</option><option value="expand">Icon expand</option><option value="slide">Slide in</option><option value="none">None</option></select></label>
+<label>Link color<input type="color" id="accent"></label><label>Glass color<input type="color" id="tint"></label>
+<label>Glass darkness<input type="range" id="opacity" min="0.4" max="0.95" step="0.01"></label>
+<label>Start when PC boots<input type="checkbox" id="autostart"></label>
+<label>Only open while Roblox is running<input type="checkbox" id="roblox_only"></label>
+<label>Update automatically<input type="checkbox" id="updates"></label>
+<button id="save">Save</button><script>
+const $ = id => document.getElementById(id), keys = ['hotkey','anim','accent','tint','opacity'], checks = ['autostart','roblox_only','updates'];
+let x, y;
+const spots = [['Top left',.17,.03],['Top center',.5,.03],['Top right',.83,.03],['Bottom left',.17,.9],['Bottom center',.5,.9],['Bottom right',.83,.9]];
+function mark(){ [...$('pos').children].forEach((b,i)=>b.classList.toggle('on', spots[i][1]===x && spots[i][2]===y)); }
+for (const [n,a,b] of spots){ const el=document.createElement('button'); el.textContent=n; el.onclick=()=>{x=a;y=b;mark()}; $('pos').append(el); }
+$('hotkey').onkeydown = e => { e.preventDefault(); if (['Control','Shift','Alt','Meta','Escape'].includes(e.key)) return;
+  e.target.value = [e.ctrlKey&&'ctrl', e.altKey&&'alt', e.shiftKey&&'shift', e.code.replace(/^(Key|Digit)/,'').toLowerCase()].filter(Boolean).join('+'); };
+$('drag').onclick = async () => { [x,y] = await pywebview.api.drag(); mark(); };
+$('save').onclick = () => { const o={x,y}; keys.forEach(k=>o[k]=$(k).value); o.opacity=+o.opacity; checks.forEach(k=>o[k]=$(k).checked); pywebview.api.save(o); };
+addEventListener('pywebviewready', async () => { const c = await pywebview.api.load(); keys.forEach(k=>$(k).value=c[k]); checks.forEach(k=>$(k).checked=c[k]);
+  x=c.x; y=c.y; mark(); $('v').textContent='Version '+c.version; if(!c.setup_done){ $('t').textContent='Welcome to Fisch It'; $('save').textContent='Finish setup'; } });
+</script>"""
+
+
+def update():
+    """Swap in the newest GitHub release, then restart."""
+    if not (cfg["updates"] and REPO and getattr(sys, "frozen", False)):
+        return
+    try:
+        with urllib.request.urlopen(f"https://api.github.com/repos/{REPO}/releases/latest", timeout=10) as r:
+            rel = json.load(r)
+        ver = lambda s: tuple(int(n) for n in s.lstrip("v").split("."))
+        if ver(rel["tag_name"]) <= ver(VERSION):
+            return
+        asset = next(a for a in rel["assets"] if a["name"] == "FischIt.exe")
+        new = HOME / "update.exe"
+        urllib.request.urlretrieve(asset["browser_download_url"], new)
+        if new.stat().st_size != asset["size"]:
+            return
+        bat = HOME / "update.bat"
+        bat.write_text(f'@echo off\n:retry\ntimeout /t 2 >nul\nmove /y "{new}" "{sys.executable}" >nul || goto retry\n'
+                       f'start "" "{sys.executable}"\n')
+        subprocess.Popen(["cmd", "/c", str(bat)], creationflags=0x08000000,
+                         env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"))
+        quit_app()
+    except Exception:
+        pass  # offline or rate limited: try again next launch
+
+
+def quit_app(*_):
+    global quitting
+    quitting = True
+    keyboard.unhook_all()
+    tray.stop()
+    for w in list(webview.windows):
+        w.destroy()
+
+
+def close_settings():
+    if not quitting:
+        panel.hide()
+        return False
+
+
+def started():
+    global tray
+    apply()
+    tray = pystray.Icon("FischIt", logo(64), "Fisch It", pystray.Menu(
+        pystray.MenuItem("Settings", lambda *_: panel.show(), default=True),
+        pystray.MenuItem("Quit", quit_app)))
+    tray.run_detached()
+    if not cfg["setup_done"]:
+        panel.show()
+    update()
+
+
+def run(module):
+    global core, panel
+    core = module
+    # first launch of a downloaded exe: install to a stable folder
+    if getattr(sys, "frozen", False) and Path(sys.executable).resolve() != EXE.resolve():
+        HOME.mkdir(exist_ok=True)
+        try:
+            shutil.copy2(sys.executable, EXE)
+        except OSError:
+            pass  # already installed and running
+        subprocess.Popen([str(EXE)], env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"))
+        os._exit(0)
+    ctypes.windll.kernel32.CreateMutexW(None, False, "FischItSingle")
+    if ctypes.windll.kernel32.GetLastError() == 183:
+        os._exit(0)
+    if CONFIG.exists():
+        try:
+            cfg.update(json.loads(CONFIG.read_text()))
+        except ValueError:
+            pass
+    core.shape, core.toggle = shape, toggle
+    panel = webview.create_window("Fisch It Settings", html=PAGE, js_api=Settings(),
+                                  width=420, height=720, hidden=True)
+    panel.events.closing += close_settings
+    webview.start(started, private_mode=False)
